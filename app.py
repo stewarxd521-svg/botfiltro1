@@ -676,6 +676,17 @@ def final_filter_decision(ratio_prev: float, ratio_entry: float, pct_4h: Optiona
     return FINAL_FLIP if in_b else FINAL_NONE
 
 
+# ── Filtro RENTABLES de ratio_dir (el último paso, editable en la web) ──────────────────────────────
+# Encendido: solo se abren las señales que, tras las zonas y el filtro final, quedan INVERTIDAS y con
+# ratio de entrada ESTRICTAMENTE mayor que el mínimo. Las demás se anotan como saltadas.
+RENT_FILTER_ENABLED = os.getenv("RATIO_DIR_RENT_FILTER", "false").lower() in ("1", "true", "yes")
+RENT_RATIO_MIN      = float(os.getenv("RATIO_DIR_RENT_RATIO_MIN", "1.32"))
+
+
+def passes_rent_filter(inverted: bool, ratio_entry: float, ratio_min: float) -> bool:
+    return bool(inverted) and ratio_entry > ratio_min
+
+
 def flip_plan(plan: dict) -> dict:
     """Invierte un plan ya resuelto: dirección contraria, el TP pasa a ser el SL y el SL el TP."""
     out = dict(plan)
@@ -757,7 +768,14 @@ def load_dir_cfg(raw) -> dict:
         d = DIR_DEFAULTS[key]
         tp, sl = _pct_or(row.get("tp"), d["tp"]), _pct_or(row.get("sl"), d["sl"])
         out[key] = {"tp": tp, "sl": sl if sl < 100 else d["sl"]}
-    return {"tp_sl": out, "ratio_exit": bool(raw.get("ratio_exit", RATIO_EXIT_BY_RATIO))}
+    try:
+        ratio_min = float(raw.get("rent_ratio_min", RENT_RATIO_MIN))
+    except (TypeError, ValueError):
+        ratio_min = RENT_RATIO_MIN
+    if not 0 <= ratio_min <= 1000:
+        ratio_min = RENT_RATIO_MIN
+    return {"tp_sl": out, "ratio_exit": bool(raw.get("ratio_exit", RATIO_EXIT_BY_RATIO)),
+            "solo_rentables": bool(raw.get("solo_rentables", RENT_FILTER_ENABLED)), "rent_ratio_min": ratio_min}
 
 
 # ── Bots ratio_p50 y ratio_be: "ratio" + cierre parcial (y, en ratio_be, SL del resto a la entrada) ──────
@@ -3245,11 +3263,12 @@ class KlineBot:
         self.log(f"[config] {ENGINE_LABELS[ENGINE_RATIO_NV]}: {self._nv_desc()}")
         return dict(self.nv_cfg)
 
-    def set_dir_config(self, tp_sl: Optional[dict] = None, ratio_exit: Optional[bool] = None) -> dict:
+    def set_dir_config(self, tp_sl: Optional[dict] = None, ratio_exit: Optional[bool] = None,
+                       solo_rentables: Optional[bool] = None, rent_ratio_min: Optional[float] = None) -> dict:
         """En caliente: tabla TP/SL por (modo, dirección) de ratio_dir. `tp_sl` puede ser parcial:
         {"INVERTIDA_SHORT": {"tp": 4.9, "sl": 8}}."""
         old = self.dir_cfg
-        new = {"tp_sl": {k: dict(v) for k, v in old["tp_sl"].items()}, "ratio_exit": old["ratio_exit"]}
+        new = {**old, "tp_sl": {k: dict(v) for k, v in old["tp_sl"].items()}}
         for key, row in (tp_sl or {}).items():
             if key not in DIR_KEYS or not isinstance(row, dict):
                 raise ValueError(f"combinación desconocida: {key} (usa {', '.join(DIR_KEYS)})")
@@ -3263,15 +3282,22 @@ class KlineBot:
                 raise ValueError("el stop loss debe ser menor que 100 %")
         if ratio_exit is not None:
             new["ratio_exit"] = bool(ratio_exit)
+        if solo_rentables is not None:
+            new["solo_rentables"] = bool(solo_rentables)
+        if rent_ratio_min is not None:
+            v = float(rent_ratio_min)
+            if not 0 <= v <= 1000:
+                raise ValueError("rent_ratio_min debe estar entre 0 y 1000")
+            new["rent_ratio_min"] = v
         if new == old:
-            return {"tp_sl": {k: dict(v) for k, v in old["tp_sl"].items()}, "ratio_exit": old["ratio_exit"]}
+            return {**old, "tp_sl": {k: dict(v) for k, v in old["tp_sl"].items()}}
         self.dir_cfg = new
         if new["tp_sl"] != old["tp_sl"]:
             self._apply_ratio_exits((ENGINE_RATIO_DIR,))
         self._save_settings()
         self.store.mark_dirty(True)
         self.log(f"[config] {ENGINE_LABELS[ENGINE_RATIO_DIR]}: {self._dir_desc()}")
-        return {"tp_sl": {k: dict(v) for k, v in new["tp_sl"].items()}, "ratio_exit": new["ratio_exit"]}
+        return {**new, "tp_sl": {k: dict(v) for k, v in new["tp_sl"].items()}}
 
     def _part_desc(self, name: str, c: Optional[dict] = None) -> str:
         c = c or self.part_cfg[name]
@@ -4661,6 +4687,10 @@ class KlineBot:
         if final_stats is not None:                          # ratio_dir: filtro final sobre lo que salió de las zonas
             plan = apply_final_filter(plan, prev[1], last[1], final_stats.get("senal_pct_4h"))
         signal_side, side = side, plan["direction"]          # dirección que se abre de verdad
+        if (eng.name == ENGINE_RATIO_DIR and self.dir_cfg["solo_rentables"]
+                and not passes_rent_filter(plan["inverted"], last[1], self.dir_cfg["rent_ratio_min"])):
+            why = "no invertida" if not plan["inverted"] else f"ratio {last[1]:g} ≤ {self.dir_cfg['rent_ratio_min']:g}"
+            return skip(f"saltada: filtro rentables ({why})")
         if eng.blocked.get(side):
             return skip(f"bloqueada: {side} desactivados")
         if self.max_open > 0 and self.open_count() >= self.max_open:
@@ -4777,7 +4807,7 @@ class KlineBot:
         return {
             "cfg": cfg, "rev": dict(self.rev_cfg), "revenge_count": self.revenge_count,
             "nv": dict(self.nv_cfg),
-            "dir": {"tp_sl": {k: dict(v) for k, v in self.dir_cfg["tp_sl"].items()}, "ratio_exit": self.dir_cfg["ratio_exit"]},
+            "dir": {**self.dir_cfg, "tp_sl": {k: dict(v) for k, v in self.dir_cfg["tp_sl"].items()}},
             "part": {n: dict(c) for n, c in self.part_cfg.items()},
             "zones": {n: dict(z) for n, z in self.zone_cfg.items()},
             "rows": rows, "watch_count": len(self.watch),
@@ -6540,8 +6570,14 @@ def _dir_set(data: dict):
                 except (TypeError, ValueError):
                     return jsonify({"ok": False, "error": f"{key}.{f} inválido"}), 400
         vals["tp_sl"] = clean
-    if "ratio_exit" in data:
-        vals["ratio_exit"] = _flag(data["ratio_exit"])
+    for key in ("ratio_exit", "solo_rentables"):
+        if key in data:
+            vals[key] = _flag(data[key])
+    if data.get("rent_ratio_min") not in (None, ""):
+        try:
+            vals["rent_ratio_min"] = float(data["rent_ratio_min"])
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "rent_ratio_min inválido"}), 400
     if not vals:
         return jsonify({"ok": False, "error": "Nada que cambiar"}), 400
     try:
@@ -7352,6 +7388,18 @@ HTML = r"""<!doctype html>
           <div class="box"><h4>Direcciones y estado</h4><div class="row c" id="rb_ratio_dir"></div></div>
         </div>
         <div class="box" style="margin-top:12px">
+          <h4>Operar solo las rentables <span class="st" id="rentSt">—</span></h4>
+          <div class="row c">
+            <button type="button" class="switch" data-act="rentToggle" id="rentOn" aria-label="Operar solo las rentables"><i></i></button>
+          </div>
+          <form id="rentForm" style="margin-top:10px">
+            <label class="f">Ratio de entrada mayor que <span id="rentCur"></span>
+              <input name="rent_ratio_min" type="number" step="0.01" min="0" max="1000" placeholder="ej. 1.32"></label>
+            <button type="submit">Guardar</button>
+          </form>
+          <div class="note" id="rentNote"></div>
+        </div>
+        <div class="box" style="margin-top:12px">
           <h4>Filtro por zonas de ratio_entry <span class="st" id="zSt_ratio_dir">—</span></h4>
           <div class="row c">
             <button type="button" class="switch" data-act="zoneToggle" data-zeng="ratio_dir" id="zOn_ratio_dir" aria-label="Activar o desactivar el filtro de zonas"><i></i></button>
@@ -7796,6 +7844,17 @@ function renderZone(n, z, xc, d) {
     : `Al abrir cada señal NUEVA: ratio_entry ≤ <b>${z.limite_invertir}</b> → <b>invertida</b> (dirección contraria, TP ${xc.sl_pct > 0 ? '+' + xc.sl_pct + '%' : 'off'} · SL ${xc.tp_pct > 0 ? '−' + xc.tp_pct + '%' : 'off'}, TP y SL intercambiados${z.tp_ratio_en_invertidas ? '; TP por ratio con la dirección original de la señal' : '; sin TP por ratio'}). `
     + `Hasta <b>${z.limite_normal}</b> → normal (TP ${tp} · SL ${sl}). Por encima → ${z.zona_alta_modo === 'no_operar' ? '<b>no se abre</b>' : 'normal'}. Las abiertas no cambian de dirección; un cambio de TP/SL les llega intercambiado a las invertidas.`;
 }
+// Filtro de rentables de ratio_dir: el último paso antes de abrir.
+function renderRent(c) {
+  const on = !!c.solo_rentables, sw = q('rentOn');
+  sw.dataset.on = on ? '1' : ''; sw.classList.toggle('on', on);
+  q('rentSt').className = 'st ' + (on ? 'on' : 'off'); q('rentSt').textContent = on ? 'ON' : 'OFF';
+  q('rentCur').textContent = `(ahora ${c.rent_ratio_min})`;
+  q('rentNote').innerHTML = on
+    ? `Solo abre las señales que, tras las zonas y el filtro final, quedan <b>invertidas</b> y con ratio de entrada <b>mayor que ${c.rent_ratio_min}</b>. Las demás salen como «saltada: filtro rentables». Las abiertas no cambian.`
+    : 'Apagado: abre todo lo que sale de las zonas y del filtro final.';
+}
+const rentText = r => `Solo rentables ${r.solo_rentables ? 'ON' : 'OFF'} · invertidas con ratio > ${r.rent_ratio_min}`;
 async function zonePost(n, body, okMsg) {
   q('rtMsg').textContent = 'Guardando…';
   try {
@@ -8010,6 +8069,7 @@ function render(d) {
   q('rtCurMax').textContent = `(ahora ${rc.drop_max_pct}%)`;
   q('rtCurTp').textContent = `(ahora ${rc.tp_pct > 0 ? '+' + rc.tp_pct + '%' : 'apagado'})`;
   q('rtCurSl').textContent = `(ahora ${rc.sl_pct > 0 ? '−' + rc.sl_pct + '%' : 'apagado'})`;
+  renderRent(r.dir || {});
   for (const zn of ZONED) renderZone(zn, (r.zones || {})[zn] || {}, zn === 'ratio' ? rc : zn === 'ratio_rev' ? rv : exitOf(d, zn), d);
   const be = q('rtBtnExit');
   be.dataset.on = rc.ratio_exit ? '1' : '';
@@ -8268,6 +8328,7 @@ const ACTIONS = {
                    : '¿Apagar el filtro de zonas? Las señales nuevas se abren en su dirección, como antes. Las abiertas no cambian.'))
       zonePost(b.dataset.zeng, {filtro_ratio_activo: on}, zoneMsg);
   },
+  rentToggle(b) { xPost('ratio_dir', {solo_rentables: !b.dataset.on}, rentText); },
   zoneTpInv(b) { zonePost(b.dataset.zeng, {tp_ratio_en_invertidas: !b.dataset.on}, zoneMsg); },
   revToggle(b) {
     const on = !b.dataset.on;
@@ -8370,6 +8431,11 @@ q('dirForm').addEventListener('submit', async ev => {
     if (v !== '') (tp_sl[k] = tp_sl[k] || {})[fld] = v;
   }
   if (await xPost('ratio_dir', {tp_sl}, r => dirText(r))) f.reset();
+});
+q('rentForm').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const f = ev.target, v = f.rent_ratio_min.value;
+  if (v !== '' && await xPost('ratio_dir', {rent_ratio_min: v}, rentText)) f.reset();
 });
 q('rvExitForm').addEventListener('submit', async ev => {
   ev.preventDefault();
